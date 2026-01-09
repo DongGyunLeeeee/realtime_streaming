@@ -11,6 +11,8 @@ import 'package:wifi_iot/wifi_iot.dart';
 import 'setting/setting_page.dart';
 import 'config.dart';
 import 'player/rtsp_player_manager.dart'; // ★ [추가] 분리한 매니저 import
+import 'player/radar_receiver.dart';
+import 'player/radar_visualizer.dart';
 
 class StreamPage extends StatefulWidget {
   const StreamPage({super.key});
@@ -34,6 +36,10 @@ class _StreamPageState extends State<StreamPage> {
   late final RtspPlayerManager _playerManager;
   bool _isPlaying = false; // UI 상태용 변수는 유지
 
+  // radar
+  late final RadarReceiver _radarReceiver;
+  List<dynamic> _currentPointCloud = []; // 현재 화면에 그릴 점들
+
   // --- 블루투스 & 와이파이 ---
   BluetoothDevice? _connectedDevice;
   bool _isWifiConnected = false;
@@ -55,10 +61,26 @@ class _StreamPageState extends State<StreamPage> {
 
     _initBlePermissions();
     _checkWifiStatus();
+    // 레이다 리시버 시작
+    _radarReceiver = RadarReceiver();
+    _radarReceiver.start(8888); // 8888 포트 리스닝
+
+    // 데이터 들어오면 화면 갱신
+    _radarReceiver.frameStream.listen((data) {
+      if (mounted) {
+        setState(() {
+          // JSON 구조에 따라 키값 확인 필요 ('pointCloud' 라고 가정)
+          if (data.containsKey('pointCloud') && data['pointCloud'] != null) {
+            _currentPointCloud = data['pointCloud'];
+          }
+        });
+      }
+    });
   }
 
   @override
   void dispose() {
+    _radarReceiver.stop();
     _playerManager.dispose(); // ★ [변경] 매니저 정리
     _connectionSubscription?.cancel();
     _connectedDevice?.disconnect();
@@ -257,12 +279,51 @@ class _StreamPageState extends State<StreamPage> {
                 width: double.infinity,
                 margin: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: Colors.black87,
+                  color: Colors.black, // 배경 완전 검정
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(color: Colors.greenAccent),
                 ),
-                child: const Center(
-                  child: Icon(Icons.radar, size: 80, color: Colors.greenAccent),
+                // ★ [변경] Stack 구조 단순화
+                child: ClipRRect(
+                  // 둥근 테두리 안으로 3D 화면이 잘리도록
+                  borderRadius: BorderRadius.circular(12),
+                  child: Stack(
+                    children: [
+                      // 1. 3D 뷰어 (이제 이걸 손가락으로 돌릴 수 있음!)
+                      RadarVisualizer(
+                        pointCloud: _currentPointCloud,
+                        // ★ config.dart에 박아둔 센서 위치 전달
+                        sensorLocation: AppConfig.radarSensorPosition,
+                      ),
+
+                      // 2. 텍스트 정보 (좌측 하단)
+                      Positioned(
+                        bottom: 10,
+                        left: 10,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              "Points: ${_currentPointCloud.length}",
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            // 범례 설명 업데이트
+                            const Text(
+                              "🟠 Sensor\n🟢 Detected Points\n── Axes (RGB)",
+                              style: TextStyle(
+                                color: Colors.grey,
+                                fontSize: 10,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
