@@ -3,14 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:media_kit_video/media_kit_video.dart'; // Video 위젯은 여기서 씀
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:wifi_iot/wifi_iot.dart';
 
 import 'setting/setting_page.dart';
 import 'config.dart';
-import 'player/rtsp_player_manager.dart'; // ★ [추가] 분리한 매니저 import
+import 'player/rtsp_player_manager.dart';
 import 'player/radar_receiver.dart';
 import 'player/radar_visualizer.dart';
 
@@ -29,18 +29,24 @@ class _StreamPageState extends State<StreamPage> {
   // --- 프로토콜 ---
   final String cmdStreamOn = AppConfig.bluetoothCommandStreamOn;
   final String cmdStreamOff = AppConfig.bluetoothCommandStreamOff;
+
+  // ★ [추가] 레이다 커맨드 가져오기
+  final String cmdRadarOn = AppConfig.bluetoothCommandRadarOn;
+  final String cmdRadarOff = AppConfig.bluetoothCommandRadarOff;
+
   final String notifyStartStream = AppConfig.bluetoothNotifyStartStream;
   final String notifyStopStream = AppConfig.bluetoothNotifyStopStream;
 
-  // --- ★ [변경] 플레이어 매니저 ---
+  // 플레이어 매니저
   late final RtspPlayerManager _playerManager;
-  bool _isPlaying = false; // UI 상태용 변수는 유지
+  bool _isPlaying = false; // 스트리밍 상태
+  bool _isRadarScanning = false; // ★ [추가] 레이다 작동 상태
 
   // radar
   late final RadarReceiver _radarReceiver;
-  List<dynamic> _currentPointCloud = []; // 현재 화면에 그릴 점들
+  List<dynamic> _currentPointCloud = [];
 
-  // --- 블루투스 & 와이파이 ---
+  // 블루투스 & 와이파이
   BluetoothDevice? _connectedDevice;
   bool _isWifiConnected = false;
 
@@ -53,23 +59,18 @@ class _StreamPageState extends State<StreamPage> {
   @override
   void initState() {
     super.initState();
-
-    // ★ [변경] 플레이어 매니저 생성 및 초기화
-    // onLog에 _addLog를 연결해주면 매니저 내부 로그도 화면에 뜹니다.
     _playerManager = RtspPlayerManager(onLog: _addLog);
     _playerManager.init();
 
     _initBlePermissions();
     _checkWifiStatus();
-    // 레이다 리시버 시작
-    _radarReceiver = RadarReceiver();
-    _radarReceiver.start(8888); // 8888 포트 리스닝
 
-    // 데이터 들어오면 화면 갱신
+    _radarReceiver = RadarReceiver();
+    _radarReceiver.start(8888);
+
     _radarReceiver.frameStream.listen((data) {
       if (mounted) {
         setState(() {
-          // JSON 구조에 따라 키값 확인 필요 ('pointCloud' 라고 가정)
           if (data.containsKey('pointCloud') && data['pointCloud'] != null) {
             _currentPointCloud = data['pointCloud'];
           }
@@ -81,13 +82,14 @@ class _StreamPageState extends State<StreamPage> {
   @override
   void dispose() {
     _radarReceiver.stop();
-    _playerManager.dispose(); // ★ [변경] 매니저 정리
+    _playerManager.dispose();
     _connectionSubscription?.cancel();
     _connectedDevice?.disconnect();
     super.dispose();
   }
 
-  // ... (와이파이, 블루투스 권한/연결 로직은 기존과 동일하므로 생략하지 않고 그대로 유지) ...
+  // ... (와이파이, 블루투스 연결/탐색 로직은 기존과 동일하므로 생략) ...
+  // _checkWifiStatus, _initBlePermissions, _connectToDevice, _discoverServices, _sendCommand 등 기존 유지
 
   // --- [와이파이 체크] ---
   Future<void> _checkWifiStatus() async {
@@ -142,6 +144,7 @@ class _StreamPageState extends State<StreamPage> {
       _addLog("🔍 서비스 탐색...");
       List<BluetoothService> services = await device.discoverServices();
       for (var service in services) {
+        _addLog(service.uuid.toString().toUpperCase());
         if (service.uuid.toString().toUpperCase().contains(
           targetServiceUuid.toUpperCase(),
         )) {
@@ -169,7 +172,6 @@ class _StreamPageState extends State<StreamPage> {
               String msg = utf8.decode(value, allowMalformed: true).trim();
               _addLog("[수신]: $msg");
 
-              // ★ [변경] 매니저 함수 호출로 변경
               if (msg == notifyStartStream) {
                 _addLog("📡 모듈 요청 -> 시작");
                 _startStreamAction();
@@ -205,23 +207,37 @@ class _StreamPageState extends State<StreamPage> {
     }
   }
 
-  // --- ★ [변경] 플레이어 제어 액션 (Wrapper Functions) ---
+  // --- 플레이어 제어 액션 ---
   Future<void> _startStreamAction() async {
     if (_connectedDevice == null) {
       _addLog("⚠️ 블루투스 연결 필요");
       return;
     }
     if (_isPlaying) return;
-
-    // 매니저에게 위임
     await _playerManager.play(AppConfig.rtspUrl);
     setState(() => _isPlaying = true);
   }
 
   Future<void> _stopStreamAction() async {
-    // 매니저에게 위임
     await _playerManager.stop();
     setState(() => _isPlaying = false);
+  }
+
+  // --- ★ [추가] 레이다 제어 액션 ---
+  void _startRadarAction() {
+    if (_connectedDevice != null) {
+      _sendCommand(cmdRadarOn); // 블루투스 전송
+      setState(() => _isRadarScanning = true);
+    } else {
+      _addLog("⚠️ 블루투스 연결 필요");
+    }
+  }
+
+  void _stopRadarAction() {
+    if (_connectedDevice != null) {
+      _sendCommand(cmdRadarOff); // 블루투스 전송
+      setState(() => _isRadarScanning = false);
+    }
   }
 
   // --- [로그] ---
@@ -234,6 +250,16 @@ class _StreamPageState extends State<StreamPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        // ★ [추가] 왼쪽 상단 로고
+        leading: Padding(
+          padding: const EdgeInsets.all(8.0), // 로고 주변 여백
+          child: Image.asset(
+            'assets/logo_wo_background.png',
+            fit: BoxFit.contain, // 비율 유지하며 공간 안에 맞춤
+          ),
+        ),
+        leadingWidth: 70, // 로고가 들어갈 공간 너비 (필요시 조절)
+
         centerTitle: true,
         title: Row(
           mainAxisSize: MainAxisSize.min,
@@ -279,24 +305,18 @@ class _StreamPageState extends State<StreamPage> {
                 width: double.infinity,
                 margin: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: Colors.black, // 배경 완전 검정
+                  color: Colors.black,
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(color: Colors.greenAccent),
                 ),
-                // ★ [변경] Stack 구조 단순화
                 child: ClipRRect(
-                  // 둥근 테두리 안으로 3D 화면이 잘리도록
                   borderRadius: BorderRadius.circular(12),
                   child: Stack(
                     children: [
-                      // 1. 3D 뷰어 (이제 이걸 손가락으로 돌릴 수 있음!)
                       RadarVisualizer(
                         pointCloud: _currentPointCloud,
-                        // ★ config.dart에 박아둔 센서 위치 전달
                         sensorLocation: AppConfig.radarSensorPosition,
                       ),
-
-                      // 2. 텍스트 정보 (좌측 하단)
                       Positioned(
                         bottom: 10,
                         left: 10,
@@ -311,7 +331,6 @@ class _StreamPageState extends State<StreamPage> {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            // 범례 설명 업데이트
                             const Text(
                               "🟠 Sensor\n🟢 Detected Points\n── Axes (RGB)",
                               style: TextStyle(
@@ -328,22 +347,63 @@ class _StreamPageState extends State<StreamPage> {
               ),
             ),
 
-            // ★ [변경] Video 위젯 사용 부분
+            // ★ [추가] Radar 제어 버튼 (Video 위젯 위쪽)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      // 블루투스 연결되어 있고, 스캔 중이 아닐 때만 활성
+                      onPressed: (_connectedDevice != null && !_isRadarScanning)
+                          ? _startRadarAction
+                          : null,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.green,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      icon: const Icon(Icons.radar), // 아이콘 변경
+                      label: const Text("Radar 시작"),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: (_connectedDevice != null && _isRadarScanning)
+                          ? _stopRadarAction
+                          : null,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.red,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      icon: const Icon(Icons.stop_circle), // 아이콘 변경
+                      label: const Text("Radar 중지"),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Video 영역
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: AspectRatio(
-                aspectRatio: 4 / 3,
+                aspectRatio: 16 / 9,
                 child: Container(
                   color: Colors.black,
-                  // 매니저가 가지고 있는 컨트롤러를 연결
-                  child: Video(controller: _playerManager.controller),
+                  child: Video(
+                    controller: _playerManager.controller,
+                    fit: BoxFit.contain,
+                  ),
                 ),
               ),
             ),
 
             const SizedBox(height: 10),
 
-            // 버튼 영역
+            // ★ [변경] Streaming 제어 버튼
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
               child: Row(
@@ -362,7 +422,7 @@ class _StreamPageState extends State<StreamPage> {
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       icon: const Icon(Icons.play_arrow),
-                      label: const Text("시작"),
+                      label: const Text("Streaming 시작"), // 텍스트 변경
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -382,7 +442,7 @@ class _StreamPageState extends State<StreamPage> {
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       icon: const Icon(Icons.stop),
-                      label: const Text("중지"),
+                      label: const Text("Streaming 중지"), // 텍스트 변경
                     ),
                   ),
                 ],
