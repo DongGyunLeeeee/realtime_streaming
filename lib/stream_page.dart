@@ -251,14 +251,18 @@ class _StreamPageState extends State<StreamPage> {
     return Scaffold(
       appBar: AppBar(
         // ★ [추가] 왼쪽 상단 로고
+        leadingWidth: 150, // 로고가 들어갈 공간 너비 (필요시 조절)
+
         leading: Padding(
-          padding: const EdgeInsets.all(8.0), // 로고 주변 여백
+          // 왼쪽(벽) 간격 8.0은 유지하고,
+          // 위/아래/오른쪽은 여유를 줘서 이미지가 커질 수 있게 함
+          padding: const EdgeInsets.only(left: 8.0),
           child: Image.asset(
             'assets/logo_wo_background.png',
-            fit: BoxFit.contain, // 비율 유지하며 공간 안에 맞춤
+            fit: BoxFit.contain, // 비율 유지하면서 공간 꽉 채우기
+            alignment: Alignment.centerLeft, // 왼쪽 정렬 (글자가 있다면 왼쪽부터 시작되게)
           ),
         ),
-        leadingWidth: 70, // 로고가 들어갈 공간 너비 (필요시 조절)
 
         centerTitle: true,
         title: Row(
