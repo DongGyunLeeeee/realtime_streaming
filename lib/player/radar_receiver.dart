@@ -7,18 +7,19 @@ import 'package:flutter/foundation.dart';
 class RadarReceiver {
   RawDatagramSocket? _socket;
 
-  // 완성된 프레임(JSON)이 들어오면 알려주는 스트림
   final StreamController<Map<String, dynamic>> _frameStreamCtrl =
       StreamController.broadcast();
   Stream<Map<String, dynamic>> get frameStream => _frameStreamCtrl.stream;
 
-  // 조각난 패킷을 모아둘 버퍼: Map<FrameID, Map<PacketIndex, Data>>
   final Map<int, Map<int, Uint8List>> _buffer = {};
-  final Map<int, int> _totalPacketsInfo = {}; // 각 프레임의 총 패킷 수 정보
+  final Map<int, int> _totalPacketsInfo = {};
+
+  // ★ [핵심] 가장 최근에 받은 프레임 번호를 기록
+  int _latestFrameId = -1;
 
   Future<void> start(int port) async {
     _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, port);
-    debugPrint("📡 Radar UDP Listening on port $port");
+    debugPrint("📡 Radar UDP Listening on port $port (Latest-First Mode)");
 
     _socket!.listen((RawSocketEvent event) {
       if (event == RawSocketEvent.read) {
@@ -28,71 +29,81 @@ class RadarReceiver {
         }
       }
     });
+
+    // ★ [삭제] 이제 타이머는 필요 없습니다!
+    // 들어오는 패킷이 스스로 청소부 역할을 하니까요.
+  }
+
+  void stop() {
+    _socket?.close();
   }
 
   void _processPacket(Uint8List packet) {
-    if (packet.length < 8) return; // 헤더보다 작으면 무시
+    if (packet.length < 8) return;
 
-    // 1. 헤더 파싱 (Python의 struct.pack('>IHH')와 동일하게)
     final byteData = ByteData.sublistView(packet);
     final frameId = byteData.getUint32(0, Endian.big);
     final totalPackets = byteData.getUint16(4, Endian.big);
     final packetIndex = byteData.getUint16(6, Endian.big);
-
-    // 실제 데이터 부분
     final chunkData = packet.sublist(8);
 
-    // 2. 버퍼링
+    // ─────────────────────────────────────────────────────────────
+    // ★ [핵심 로직] 최신 프레임 우선 정책
+    // ─────────────────────────────────────────────────────────────
+
+    // 1. 더 최신 프레임이 들어왔다면?
+    if (frameId > _latestFrameId) {
+      // "새 프레임이 시작됐다! 지난 프레임(미완성)들은 이제 필요 없다."
+      // 과감하게 이전 버퍼를 다 비웁니다.
+      _buffer.clear();
+      _totalPacketsInfo.clear();
+
+      // 최신 번호 갱신
+      _latestFrameId = frameId;
+    }
+    // 2. 이미 지나간(오래된) 프레임 패킷이 지각해서 도착했다면?
+    else if (frameId < _latestFrameId) {
+      // "이미 53번 프레임 처리 중인데 52번 패킷이 이제 왔니? 넌 아웃이야."
+      return; // 가차 없이 무시 (Drop)
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 이 아래는 기존과 동일 (현재 최신 프레임 조립)
+    // ─────────────────────────────────────────────────────────────
+
     if (!_buffer.containsKey(frameId)) {
       _buffer[frameId] = {};
       _totalPacketsInfo[frameId] = totalPackets;
     }
     _buffer[frameId]![packetIndex] = chunkData;
 
-    // 3. 조립 완료 검사
+    // 다 모였으면 조립
     if (_buffer[frameId]!.length == totalPackets) {
       _reassembleFrame(frameId, totalPackets);
     }
   }
 
   void _reassembleFrame(int frameId, int totalCount) {
-    // 순서대로 데이터 합치기
     final builder = BytesBuilder();
     for (int i = 0; i < totalCount; i++) {
       if (_buffer[frameId]!.containsKey(i)) {
         builder.add(_buffer[frameId]![i]!);
       } else {
-        // 중간에 하나라도 빠졌으면.. 이 프레임은 버립니다. (UDP의 숙명)
-        debugPrint("❌ Frame $frameId: Packet $i missing. Dropped.");
-        _cleanup(frameId);
-        return;
+        return; // 여기 올 일은 거의 없겠지만 방어 코드
       }
     }
 
     try {
       String jsonString = utf8.decode(builder.toBytes());
       Map<String, dynamic> jsonData = json.decode(jsonString);
-
-      // UI로 데이터 전송
       _frameStreamCtrl.add(jsonData);
-      debugPrint("✅ Frame $frameId reassembled completely!");
+
+      // 조립 완료 후에도 메모리 정리는 필요합니다.
+      // (다음 프레임 오기 전까지 잠깐 유지되는 걸 방지)
+      _buffer.remove(frameId);
+      _totalPacketsInfo.remove(frameId);
     } catch (e) {
-      debugPrint("Parsing Error: $e");
+      debugPrint("❌ Frame $frameId Decode Error: $e");
     }
-
-    // 처리 완료된 데이터 삭제 (메모리 관리)
-    _cleanup(frameId);
-  }
-
-  void _cleanup(int frameId) {
-    _buffer.remove(frameId);
-    _totalPacketsInfo.remove(frameId);
-
-    // (선택사항) 너무 오래된 프레임 ID들도 가끔 청소해주는 로직 필요
-  }
-
-  void stop() {
-    _socket?.close();
-    _frameStreamCtrl.close();
   }
 }
