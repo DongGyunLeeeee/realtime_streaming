@@ -32,22 +32,44 @@ class _WifiSettingTileState extends State<WifiSettingTile> {
       _isConnecting = true;
     });
 
-    bool isWifiEnabled = await WiFiForIoTPlugin.isEnabled();
-    if (!isWifiEnabled) {
-      if (!mounted) return;
-      _showWifiOffDialog();
-      setState(() => _isConnecting = false);
-      return;
-    }
-
+    // ─────────────────────────────────────────────────────────────
+    // [1단계] 권한부터 확인 (순서 변경됨: 권한 -> 와이파이 상태)
+    // ─────────────────────────────────────────────────────────────
     var locationStatus = await Permission.location.status;
     if (!locationStatus.isGranted) {
       locationStatus = await Permission.location.request();
       if (!locationStatus.isGranted) {
         if (!mounted) return;
-        _showResultDialog("권한 필요", "Wi-Fi 연결을 위해 위치 권한이 필요합니다.", isError: true);
+        _showResultDialog(
+          "권한 필요",
+          "Wi-Fi 연결 및 확인을 위해 위치 권한이 필요합니다.",
+          isError: true,
+        );
         setState(() => _isConnecting = false);
         return;
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // [2단계] 와이파이 켜짐 확인 (안드로이드만 체크)
+    // iOS는 이 체크가 부정확하므로 건너뛰고 바로 연결 시도로 넘어감
+    // ─────────────────────────────────────────────────────────────
+    if (Platform.isAndroid) {
+      bool isWifiEnabled = await WiFiForIoTPlugin.isEnabled();
+      if (!isWifiEnabled) {
+        if (!mounted) return;
+
+        // 혹시 모르니 한 번 더 켜달라고 요청 (Android API 29 미만 호환용)
+        // API 29+에서는 설정창으로 보내야 함 (이미 다이얼로그 로직에 구현하셨음)
+        await WiFiForIoTPlugin.setEnabled(true);
+
+        // 다시 체크
+        bool checkAgain = await WiFiForIoTPlugin.isEnabled();
+        if (!checkAgain) {
+          _showWifiOffDialog();
+          setState(() => _isConnecting = false);
+          return;
+        }
       }
     }
 
@@ -55,74 +77,64 @@ class _WifiSettingTileState extends State<WifiSettingTile> {
     _showLoadingDialog("Wi-Fi 연결 중...\n($targetWifiName)");
 
     try {
-      await WiFiForIoTPlugin.disconnect();
+      if (Platform.isAndroid) {
+        await WiFiForIoTPlugin.disconnect();
+      }
 
-      bool isConnected = await WiFiForIoTPlugin.connect(
+      // 2. 연결 시도
+      // iOS는 여기서 결과가 false가 나와도 실제로는 붙는 경우가 많음
+      await WiFiForIoTPlugin.connect(
         targetWifiName,
         password: targetWifiPassword,
         security: NetworkSecurity.WPA,
         joinOnce: true,
         withInternet: false,
-      );
+      ).timeout(const Duration(seconds: 15), onTimeout: () => false); // 타임아웃 추가
+
+      // 3. [핵심 수정] 연결 결과 확인 (Double Check)
+      // connect 함수의 리턴값만 믿지 말고, 실제 SSID를 확인합니다.
+      // 연결 직후 바로 반영 안 될 수 있으니 잠시 대기 후 확인
+      await Future.delayed(const Duration(seconds: 2));
+
+      String? currentSSID = await WiFiForIoTPlugin.getSSID();
+      String cleanSSID = (currentSSID ?? "").replaceAll('"', ''); // 따옴표 제거
+
+      bool isReallyConnected = (cleanSSID == targetWifiName);
 
       if (mounted && Navigator.canPop(context)) {
-        Navigator.pop(context);
+        Navigator.pop(context); // 로딩 창 닫기
       }
 
-      if (isConnected) {
+      if (isReallyConnected) {
+        // --- 성공 로직 ---
         if (Platform.isAndroid) {
           try {
             await platform.invokeMethod('bindProcessToNetwork');
-            debugPrint("✅ 안드로이드 네트워크 바인딩 성공 (LTE 차단됨)");
-          } catch (e) {
-            debugPrint("❌ 안드로이드 네트워크 바인딩 실패: $e");
-          }
+          } catch (_) {}
         }
 
         if (!mounted) return;
         _showResultDialog(
           "연결 성공",
-          "✅ $targetWifiName 에 연결되었습니다.\n(네트워크 고정 완료)",
+          "✅ $targetWifiName 에 연결되었습니다.",
           isError: false,
         );
       } else {
-        String? currentSSID = await WiFiForIoTPlugin.getSSID();
-        String cleanSSID = (currentSSID ?? "").replaceAll('"', '');
-
+        // --- 실패 로직 ---
         if (!mounted) return;
-
-        if (cleanSSID == targetWifiName) {
-          if (Platform.isAndroid) {
-            try {
-              await platform.invokeMethod('bindProcessToNetwork');
-            } catch (_) {}
-          }
-
-          _showResultDialog(
-            "연결됨",
-            "이미 $targetWifiName 에 연결되어 있습니다.",
-            isError: false,
-          );
-        } else {
-          _showResultDialog(
-            "연결 실패",
-            "❌ 연결하지 못했습니다.\n기기 전원과 거리를 확인해주세요.",
-            isError: true,
-          );
-        }
+        _showResultDialog(
+          "연결 실패",
+          "❌ 연결 확인 실패.\n시스템 설정에서 와이파이가 연결되었는지 확인해주세요.\n(현재: $cleanSSID)",
+          isError: true,
+        );
       }
     } catch (e) {
       if (mounted && Navigator.canPop(context)) {
         Navigator.pop(context);
       }
-      if (!mounted) return;
-      _showResultDialog("오류 발생", "시스템 오류: $e", isError: true);
+      _showResultDialog("오류", "Error: $e", isError: true);
     } finally {
-      if (mounted) {
-        setState(() {
-          _isConnecting = false;
-        });
-      }
+      if (mounted) setState(() => _isConnecting = false);
     }
   }
 

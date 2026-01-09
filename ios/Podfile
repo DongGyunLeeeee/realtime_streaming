@@ -32,5 +32,16 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
+    target.build_configurations.each do |config|
+      # 1을 넣으면 활성화, 0은 비활성화입니다.
+      # 위치 권한을 사용하겠다고 명시합니다.
+      
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= [
+        '$(inherited)',
+
+        ## dart: PermissionGroup.location
+        'PERMISSION_LOCATION=1', 
+      ]
+    end
   end
 end
