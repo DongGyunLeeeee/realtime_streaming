@@ -30,7 +30,6 @@ class _StreamPageState extends State<StreamPage> {
   final String cmdStreamOn = AppConfig.bluetoothCommandStreamOn;
   final String cmdStreamOff = AppConfig.bluetoothCommandStreamOff;
 
-  // ★ [추가] 레이다 커맨드 가져오기
   final String cmdRadarOn = AppConfig.bluetoothCommandRadarOn;
   final String cmdRadarOff = AppConfig.bluetoothCommandRadarOff;
 
@@ -39,8 +38,8 @@ class _StreamPageState extends State<StreamPage> {
 
   // 플레이어 매니저
   late final RtspPlayerManager _playerManager;
-  bool _isPlaying = false; // 스트리밍 상태
-  bool _isRadarScanning = false; // ★ [추가] 레이다 작동 상태
+  bool _isPlaying = false; // 영상 스트리밍 상태
+  bool _isRadarScanning = false; // 레이다 수신 상태
 
   // radar
   late final RadarReceiver _radarReceiver;
@@ -59,15 +58,17 @@ class _StreamPageState extends State<StreamPage> {
   @override
   void initState() {
     super.initState();
+    // 1. 플레이어 초기화 (재생은 아직 안 함)
     _playerManager = RtspPlayerManager(onLog: _addLog);
     _playerManager.init();
 
     _initBlePermissions();
     _checkWifiStatus();
 
+    // 2. 레이다 리시버 초기화 (포트는 아직 안 뗍니다 -> 리소스 절약)
     _radarReceiver = RadarReceiver();
-    _radarReceiver.start(8888);
 
+    // 데이터 리스너는 미리 등록 (데이터가 안 들어오면 동작 안 함)
     _radarReceiver.frameStream.listen((data) {
       if (mounted) {
         setState(() {
@@ -81,15 +82,12 @@ class _StreamPageState extends State<StreamPage> {
 
   @override
   void dispose() {
-    _radarReceiver.stop();
+    _radarReceiver.stop(); // 앱 꺼질 때 소켓 닫기
     _playerManager.dispose();
     _connectionSubscription?.cancel();
     _connectedDevice?.disconnect();
     super.dispose();
   }
-
-  // ... (와이파이, 블루투스 연결/탐색 로직은 기존과 동일하므로 생략) ...
-  // _checkWifiStatus, _initBlePermissions, _connectToDevice, _discoverServices, _sendCommand 등 기존 유지
 
   // --- [와이파이 체크] ---
   Future<void> _checkWifiStatus() async {
@@ -125,6 +123,9 @@ class _StreamPageState extends State<StreamPage> {
               _connectedDevice = null;
               _writeCharacteristic = null;
               _readCharacteristic = null;
+              // 연결 끊기면 수신도 중지하는 것이 안전함
+              _stopStreamAction();
+              _stopRadarAction();
             });
           }
         }
@@ -144,7 +145,7 @@ class _StreamPageState extends State<StreamPage> {
       _addLog("🔍 서비스 탐색...");
       List<BluetoothService> services = await device.discoverServices();
       for (var service in services) {
-        _addLog(service.uuid.toString().toUpperCase());
+        // _addLog(service.uuid.toString().toUpperCase()); // 로그 너무 많으면 주석 처리
         if (service.uuid.toString().toUpperCase().contains(
           targetServiceUuid.toUpperCase(),
         )) {
@@ -170,14 +171,17 @@ class _StreamPageState extends State<StreamPage> {
             if (value.isEmpty) return;
             try {
               String msg = utf8.decode(value, allowMalformed: true).trim();
-              _addLog("[수신]: $msg");
+              _addLog("[수신 Notify]: $msg");
 
+              // ★ [하드웨어 알림 수신 시] 영상/레이다 모두 제어
               if (msg == notifyStartStream) {
-                _addLog("📡 모듈 요청 -> 시작");
-                _startStreamAction();
+                _addLog("📡 모듈 요청 -> 전체 시스템 시작");
+                _startStreamAction(); // 영상 켜기
+                _startRadarAction(); // 레이다 켜기
               } else if (msg == notifyStopStream) {
-                _addLog("📡 모듈 요청 -> 중지");
-                _stopStreamAction();
+                _addLog("📡 모듈 요청 -> 전체 시스템 중지");
+                _stopStreamAction(); // 영상 끄기
+                _stopRadarAction(); // 레이다 끄기
               }
             } catch (_) {}
           });
@@ -207,37 +211,49 @@ class _StreamPageState extends State<StreamPage> {
     }
   }
 
-  // --- 플레이어 제어 액션 ---
+  // ─────────────────────────────────────────────────────────────
+  // ★ [핵심] 실제 리소스를 켜고 끄는 로직 (와이파이 데이터 수신부)
+  // ─────────────────────────────────────────────────────────────
+
+  // [영상] 시작 (RTSP Play)
   Future<void> _startStreamAction() async {
-    if (_connectedDevice == null) {
-      _addLog("⚠️ 블루투스 연결 필요");
-      return;
-    }
-    if (_isPlaying) return;
+    if (_isPlaying) return; // 이미 켜져있으면 패스
+
     await _playerManager.play(AppConfig.rtspUrl);
+
     setState(() => _isPlaying = true);
+    _addLog("▶️ 영상 스트리밍 수신 시작");
   }
 
+  // [영상] 중지 (RTSP Stop)
   Future<void> _stopStreamAction() async {
+    if (!_isPlaying) return;
+
     await _playerManager.stop();
+
     setState(() => _isPlaying = false);
+    _addLog("⏹️ 영상 스트리밍 수신 중지");
   }
 
-  // --- ★ [추가] 레이다 제어 액션 ---
-  void _startRadarAction() {
-    if (_connectedDevice != null) {
-      _sendCommand(cmdRadarOn); // 블루투스 전송
-      setState(() => _isRadarScanning = true);
-    } else {
-      _addLog("⚠️ 블루투스 연결 필요");
-    }
+  // [레이다] 시작 (UDP Socket Open)
+  Future<void> _startRadarAction() async {
+    if (_isRadarScanning) return; // 이미 켜져있으면 패스
+
+    // Config에 있는 포트 번호로 소켓 열기
+    await _radarReceiver.start(AppConfig.radarPort);
+
+    setState(() => _isRadarScanning = true);
+    _addLog("📡 레이다 UDP 수신 시작 (Port: ${AppConfig.radarPort})");
   }
 
-  void _stopRadarAction() {
-    if (_connectedDevice != null) {
-      _sendCommand(cmdRadarOff); // 블루투스 전송
-      setState(() => _isRadarScanning = false);
-    }
+  // [레이다] 중지 (UDP Socket Close)
+  Future<void> _stopRadarAction() async {
+    if (!_isRadarScanning) return;
+
+    _radarReceiver.stop(); // 소켓 닫아서 리소스 반환
+
+    setState(() => _isRadarScanning = false);
+    _addLog("🛑 레이다 UDP 수신 중지");
   }
 
   // --- [로그] ---
@@ -250,20 +266,15 @@ class _StreamPageState extends State<StreamPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        // ★ [추가] 왼쪽 상단 로고
-        leadingWidth: 150, // 로고가 들어갈 공간 너비 (필요시 조절)
-
+        leadingWidth: 150,
         leading: Padding(
-          // 왼쪽(벽) 간격 8.0은 유지하고,
-          // 위/아래/오른쪽은 여유를 줘서 이미지가 커질 수 있게 함
           padding: const EdgeInsets.only(left: 8.0),
           child: Image.asset(
             'assets/logo_wo_background.png',
-            fit: BoxFit.contain, // 비율 유지하면서 공간 꽉 채우기
-            alignment: Alignment.centerLeft, // 왼쪽 정렬 (글자가 있다면 왼쪽부터 시작되게)
+            fit: BoxFit.contain,
+            alignment: Alignment.centerLeft,
           ),
         ),
-
         centerTitle: true,
         title: Row(
           mainAxisSize: MainAxisSize.min,
@@ -303,7 +314,7 @@ class _StreamPageState extends State<StreamPage> {
       body: SafeArea(
         child: Column(
           children: [
-            // Radar 영역
+            // [레이다 영역]
             Expanded(
               child: Container(
                 width: double.infinity,
@@ -351,23 +362,25 @@ class _StreamPageState extends State<StreamPage> {
               ),
             ),
 
-            // ★ [추가] Radar 제어 버튼 (Video 위젯 위쪽)
+            // [레이다 제어 버튼]
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               child: Row(
                 children: [
                   Expanded(
                     child: ElevatedButton.icon(
-                      // 블루투스 연결되어 있고, 스캔 중이 아닐 때만 활성
                       onPressed: (_connectedDevice != null && !_isRadarScanning)
-                          ? _startRadarAction
+                          ? () {
+                              _sendCommand(cmdRadarOn); // 1. 명령 전송
+                              _startRadarAction(); // 2. 내 앱 수신 시작
+                            }
                           : null,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.green,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
-                      icon: const Icon(Icons.radar), // 아이콘 변경
+                      icon: const Icon(Icons.radar),
                       label: const Text("Radar 시작"),
                     ),
                   ),
@@ -375,14 +388,17 @@ class _StreamPageState extends State<StreamPage> {
                   Expanded(
                     child: ElevatedButton.icon(
                       onPressed: (_connectedDevice != null && _isRadarScanning)
-                          ? _stopRadarAction
+                          ? () {
+                              _sendCommand(cmdRadarOff); // 1. 명령 전송
+                              _stopRadarAction(); // 2. 내 앱 수신 중지
+                            }
                           : null,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.red,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
-                      icon: const Icon(Icons.stop_circle), // 아이콘 변경
+                      icon: const Icon(Icons.stop_circle),
                       label: const Text("Radar 중지"),
                     ),
                   ),
@@ -390,7 +406,7 @@ class _StreamPageState extends State<StreamPage> {
               ),
             ),
 
-            // Video 영역
+            // [비디오 영역]
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: AspectRatio(
@@ -407,7 +423,7 @@ class _StreamPageState extends State<StreamPage> {
 
             const SizedBox(height: 10),
 
-            // ★ [변경] Streaming 제어 버튼
+            // [스트리밍 제어 버튼]
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
               child: Row(
@@ -416,8 +432,8 @@ class _StreamPageState extends State<StreamPage> {
                     child: ElevatedButton.icon(
                       onPressed: (_connectedDevice != null && !_isPlaying)
                           ? () {
-                              _sendCommand(cmdStreamOn);
-                              _startStreamAction();
+                              _sendCommand(cmdStreamOn); // 1. 명령 전송
+                              _startStreamAction(); // 2. 내 앱 수신 시작
                             }
                           : null,
                       style: ElevatedButton.styleFrom(
@@ -426,7 +442,7 @@ class _StreamPageState extends State<StreamPage> {
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       icon: const Icon(Icons.play_arrow),
-                      label: const Text("Streaming 시작"), // 텍스트 변경
+                      label: const Text("Streaming 시작"),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -435,9 +451,9 @@ class _StreamPageState extends State<StreamPage> {
                       onPressed: _isPlaying
                           ? () {
                               if (_connectedDevice != null) {
-                                _sendCommand(cmdStreamOff);
+                                _sendCommand(cmdStreamOff); // 1. 명령 전송
                               }
-                              _stopStreamAction();
+                              _stopStreamAction(); // 2. 내 앱 수신 중지
                             }
                           : null,
                       style: ElevatedButton.styleFrom(
@@ -446,7 +462,7 @@ class _StreamPageState extends State<StreamPage> {
                         padding: const EdgeInsets.symmetric(vertical: 15),
                       ),
                       icon: const Icon(Icons.stop),
-                      label: const Text("Streaming 중지"), // 텍스트 변경
+                      label: const Text("Streaming 중지"),
                     ),
                   ),
                 ],

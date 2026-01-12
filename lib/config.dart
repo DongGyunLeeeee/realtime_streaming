@@ -7,6 +7,7 @@ class AppConfig {
 
   // [네트워크 설정]
   static const String rtspUrl = "rtsp://192.168.3.1:8554/test";
+  static const int radarPort = 8888;
 
   // [블루투스 설정]
   static const String bluetoothDeviceName = "MacBook Air";
