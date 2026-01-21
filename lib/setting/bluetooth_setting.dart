@@ -106,11 +106,14 @@ class _BleScanDialogState extends State<_BleScanDialog> {
             }
 
             // ★ [필터링] 설정 파일의 이름과 일치하는 기기만 리스트에 표시
-            final results = snapshot.data!
-                .where(
-                  (r) => r.device.platformName == AppConfig.bluetoothDeviceName,
-                )
-                .toList();
+            final targetName = AppConfig.bluetoothDeviceName.trim();
+
+            // ★ [필터링] platformName(캐시/디바이스명) 또는 advName(광고명) 중 하나라도 targetName과 같으면 표시
+            final results = snapshot.data!.where((r) {
+              final platformName = r.device.platformName.trim();
+              final advName = r.advertisementData.advName.trim();
+              return platformName == targetName || advName == targetName;
+            }).toList();
 
             if (results.isEmpty) {
               return const Center(child: Text("검색된 기기가 없습니다."));
@@ -124,10 +127,16 @@ class _BleScanDialogState extends State<_BleScanDialog> {
                 final isConnecting =
                     _connectingDeviceId == r.device.remoteId.toString();
 
+                final displayName = r.device.platformName.trim().isNotEmpty
+                    ? r.device.platformName.trim()
+                    : (r.advertisementData.advName.trim().isNotEmpty
+                          ? r.advertisementData.advName.trim()
+                          : r.device.remoteId.toString());
+
                 return ListTile(
                   leading: const Icon(Icons.bluetooth, color: Colors.green),
                   title: Text(
-                    r.device.platformName,
+                    displayName,
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: Text(r.device.remoteId.toString()),

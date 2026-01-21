@@ -2,16 +2,17 @@ import 'package:vector_math/vector_math_64.dart' as v;
 
 class AppConfig {
   // [Wi-Fi 설정]
-  static const String wifiSSID = "MacBook Air";
-  static const String wifiPassword = "password1234";
+  static const String wifiSSID = "RPi_Radar";
+  static const String wifiPassword = "12345678";
 
   // [네트워크 설정]
-  static const String rtspUrl = "rtsp://192.168.3.1:8554/test";
+  static const String rtspUrl = "rtsp://192.168.50.1:8554/test";
   static const int radarPort = 8888;
 
   // [블루투스 설정]
-  static const String bluetoothDeviceName = "MacBook Air";
-  static const String bluetoothDeviceUuid = "1111";
+  static const String bluetoothDeviceName = "SEERU";
+  static const String bluetoothDeviceUuid =
+      "00001111-0000-1000-8000-00805F9B34FB";
 
   // 기존 스트리밍 커맨드
   static const String bluetoothCommandStreamOn = "STREAM_ON";
